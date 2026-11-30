@@ -1,3 +1,6 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
 interface GitHubUser {
   login: string;
   avatar_url: string;
@@ -134,6 +137,45 @@ interface PortfolioProject {
   technologies: string[];
 }
 
+// etelej.com blocks hotlinking from foreign referers, so portfolio images are
+// downloaded at build time and served from this site instead.
+async function savePortfolioImage(
+  imageUrl: string,
+  saved: Map<string, string>,
+  usedNames: Set<string>
+): Promise<string> {
+  const existing = saved.get(imageUrl);
+  if (existing) return existing;
+
+  try {
+    const url = new URL(imageUrl);
+    const rawName = path.basename(url.pathname) || 'image.png';
+    const ext = path.extname(rawName) || '.png';
+    const stem = path.basename(rawName, ext).replace(/[^a-zA-Z0-9._-]/g, '_');
+
+    let name = `${stem}${ext}`;
+    let n = 1;
+    while (usedNames.has(name)) {
+      name = `${stem}-${n++}${ext}`;
+    }
+
+    const response = await fetch(url.toString());
+    if (!response.ok) return imageUrl;
+
+    const dir = path.join(process.cwd(), 'dist', 'portfolio');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, name), Buffer.from(await response.arrayBuffer()));
+
+    const publicPath = `/portfolio/${name}`;
+    usedNames.add(name);
+    saved.set(imageUrl, publicPath);
+    return publicPath;
+  } catch (error) {
+    console.error(`Failed to localize portfolio image ${imageUrl}:`, error);
+    return imageUrl;
+  }
+}
+
 export async function fetchPortfolioProjects(): Promise<PortfolioProject[]> {
   try {
     const response = await fetch('https://etelej.com/');
@@ -146,57 +188,72 @@ export async function fetchPortfolioProjects(): Promise<PortfolioProject[]> {
     
     // Parse the HTML to extract portfolio projects using the actual structure
     const projects: PortfolioProject[] = [];
+    const savedImages = new Map<string, string>();
+    const usedImageNames = new Set<string>();
     
-    // Pattern to match individual project cards with media-cell structure
-    const projectPattern = /<div[^>]*class="media-cell[^"]*"[^>]*>[\s\S]*?<\/div>\s*<\/div>/g;
+    // Project cards on etelej.com are <a class="app-card"> elements
+    const projectPattern = /<a class="app-card" href="([^"]+)">([\s\S]*?)<\/a>/g;
+    
+    const decodeEntities = (text: string) =>
+      text
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'");
     
     let match;
     while ((match = projectPattern.exec(html)) !== null && projects.length < 6) {
-      const projectHtml = match[0];
+      const url = match[1];
+      const projectHtml = match[2];
       
       // Extract image source
       const imgMatch = projectHtml.match(/<img\s+src="([^"]+)"/);
       const imagePath = imgMatch ? imgMatch[1] : '';
       
-      // Extract project URL
-      const linkMatch = projectHtml.match(/<a\s+href="([^"]+)"><\/a>/);
-      const url = linkMatch ? linkMatch[1] : '';
-      
       // Extract title from h3
-      const titleMatch = projectHtml.match(/<h3>([^<]+)<\/h3>/);
-      const name = titleMatch ? titleMatch[1].trim() : '';
+      const titleMatch = projectHtml.match(/<h3>([\s\S]*?)<\/h3>/);
+      const name = titleMatch ? decodeEntities(titleMatch[1].trim()) : '';
       
       // Extract description from p tag
       const descMatch = projectHtml.match(/<p>([\s\S]*?)<\/p>/);
       let description = '';
       if (descMatch) {
         // Clean up description by removing HTML tags and extra whitespace
-        description = descMatch[1]
-          .replace(/<[^>]*>/g, ' ') // Remove HTML tags
-          .replace(/\s+/g, ' ') // Normalize whitespace
-          .trim();
+        description = decodeEntities(
+          descMatch[1]
+            .replace(/<[^>]*>/g, ' ') // Remove HTML tags
+            .replace(/\s+/g, ' ') // Normalize whitespace
+            .trim()
+        );
       }
       
-      // Extract technologies from tech-tag spans
-      const techMatches = projectHtml.match(/<span class="tech-tag">([^<]+)<\/span>/g);
+      // Extract technologies from tag spans
+      const techMatches = projectHtml.match(/<span>([^<]+)<\/span>/g);
       const technologies: string[] = [];
       if (techMatches) {
         techMatches.forEach(techMatch => {
-          const techName = techMatch.match(/<span class="tech-tag">([^<]+)<\/span>/);
+          const techName = techMatch.match(/<span>([^<]+)<\/span>/);
           if (techName) {
-            technologies.push(techName[1].trim());
+            technologies.push(decodeEntities(techName[1].trim()));
           }
         });
       }
       
       // Only add project if we have essential data
       if (name && url && imagePath) {
-        const image = imagePath.startsWith('/') ? `https://etelej.com${imagePath}` : imagePath;
-        
+        const absolute = (pathOrUrl: string) =>
+          pathOrUrl.startsWith('/') ? `https://etelej.com${pathOrUrl}` : pathOrUrl;
+        const image = await savePortfolioImage(
+          absolute(imagePath),
+          savedImages,
+          usedImageNames
+        );
+
         projects.push({
           name,
           description,
-          url,
+          url: absolute(url),
           image,
           technologies: technologies.slice(0, 4) // Limit to 4 technologies
         });
